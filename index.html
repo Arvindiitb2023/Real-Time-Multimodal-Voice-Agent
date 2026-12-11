@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streaming multimodal voice assistant</title>
+<style>
+  :root { --bg:#14171c; --panel:#1d222a; --line:#2d343f; --text:#e6e9ee; --mute:#8d97a6; --accent:#5cc8ff; --warn:#ffb454; --ok:#7bd88f; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1000px; margin:0 auto; padding:20px; display:grid; gap:16px; grid-template-columns: 340px 1fr; }
+  @media (max-width:760px){ main{ grid-template-columns:1fr; } }
+  h1 { font-size:18px; margin:0 0 4px; } p.sub { margin:0 0 12px; color:var(--mute); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  video { width:100%; border-radius:6px; background:#000; display:block; }
+  button { font:inherit; background:var(--accent); color:#04202e; border:0; border-radius:6px; padding:8px 14px; cursor:pointer; }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--warn); outline-offset:2px; }
+  button.stop { background:var(--line); color:var(--text); }
+  #state { display:inline-block; padding:2px 10px; border-radius:99px; background:var(--line); color:var(--mute); }
+  #state.listening { background:#1f3b2a; color:var(--ok); } #state.speaking { background:#173547; color:var(--accent); }
+  #log { height:340px; overflow:auto; display:flex; flex-direction:column; gap:6px; }
+  .u { color:var(--ok); } .a { color:var(--text); } .sys { color:var(--mute); font-size:13px; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:2px 12px; margin:8px 0 0; font-variant-numeric:tabular-nums; }
+  dt { color:var(--mute); } dd { margin:0; }
+  form { display:flex; gap:8px; margin-top:10px; } input { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; }
+  #meter { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin-top:8px; } #meter i { display:block; height:100%; width:0; background:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <h1>Talk to your camera</h1>
+    <p class="sub">Use headphones for the cleanest interruptions.</p>
+    <div class="panel">
+      <video id="cam" autoplay muted playsinline></video>
+      <div id="meter"><i></i></div>
+      <p style="display:flex;gap:8px;align-items:center;margin:10px 0 0">
+        <button id="go">Start</button><button id="stop" class="stop" hidden>Stop</button><span id="state">idle</span>
+      </p>
+      <dl id="stats"></dl>
+    </div>
+  </section>
+  <section class="panel">
+    <div id="log" aria-live="polite"></div>
+    <form id="tf"><input id="ti" placeholder="Or type a question and press Enter" autocomplete="off"><button>Send</button></form>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const log = (cls, txt) => { const d = document.createElement('div'); d.className = cls; d.textContent = txt; $('#log').append(d); $('#log').scrollTop = 1e9; return d; };
+const stats = {}; const showStats = () => { $('#stats').innerHTML = Object.entries(stats).map(([k,v]) => `<dt>${k}</dt><dd>${v}</dd>`).join(''); };
+
+let ws, ctx, stream, worklet, hello, sources = [], playHead = 0, dropUpTo = 0, latestTurn = 0, loudRun = 0, curA = null, vidFps = 2, vidTimer;
+
+const WORKLET = `
+class Cap extends AudioWorkletProcessor {
+  constructor(){ super(); this.q=[]; this.t=0; this.out=[]; this.ratio=sampleRate/16000; }
+  process(inputs){
+    const x = inputs[0][0]; if(!x) return true;
+    for (let i=0;i<x.length;i++) this.q.push(x[i]);
+    while (this.t+1 < this.q.length) { const i=Math.floor(this.t), f=this.t-i; this.out.push(this.q[i]*(1-f)+this.q[i+1]*f); this.t+=this.ratio; }
+    const d=Math.floor(this.t); this.q.splice(0,d); this.t-=d;
+    while (this.out.length>=320) { const fr=new Int16Array(320); for(let i=0;i<320;i++) fr[i]=Math.max(-1,Math.min(1,this.out[i]))*32767; this.out.splice(0,320); this.port.postMessage(fr.buffer,[fr.buffer]); }
+    return true;
+  }
+}
+registerProcessor('cap', Cap);`;
+
+function stopPlayback() { sources.forEach(s => { try { s.onended = null; s.stop(); } catch(e){} }); sources = []; playHead = 0; }
+function playChunk(i16, rate) {
+  const f = new Float32Array(i16.length); for (let i=0;i<i16.length;i++) f[i] = i16[i]/32768;
+  const buf = ctx.createBuffer(1, f.length, rate); buf.copyToChannel(f, 0);
+  const s = ctx.createBufferSource(); s.buffer = buf; s.connect(ctx.destination);
+  playHead = Math.max(playHead, ctx.currentTime + 0.03); s.start(playHead); playHead += buf.duration;
+  sources.push(s); s.onended = () => { sources = sources.filter(x => x !== s); };
+}
+const isPlaying = () => sources.length > 0;
+
+function onMic(buf) {
+  const i16 = new Int16Array(buf);
+  const m = new Uint8Array(1 + buf.byteLength); m[0] = 1; m.set(new Uint8Array(buf), 1);
+  if (ws.readyState === 1) ws.send(m);
+  let s = 0; for (let i=0;i<i16.length;i++) s += i16[i]*i16[i]; const rms = Math.sqrt(s/i16.length);
+  $('#meter i').style.width = Math.min(100, rms/60) + '%';
+  // client-side barge-in: stop local playback within ~60 ms of speech; server cancels generation in parallel
+  const thr = isPlaying() ? 2400 : 99999;
+  loudRun = rms > thr ? loudRun + 1 : 0;
+  if (loudRun >= 3) { loudRun = 0; const t0 = performance.now(); dropUpTo = latestTurn; stopPlayback(); stats['local stop'] = (performance.now()-t0).toFixed(1) + ' ms after detection'; showStats(); }
+}
+
+function onMsg(e) {
+  if (e.data instanceof ArrayBuffer) {
+    const dv = new DataView(e.data); const turn = dv.getUint32(1);
+    latestTurn = Math.max(latestTurn, turn);
+    if (turn <= dropUpTo) return;                                   // stale audio from a cancelled turn
+    playChunk(new Int16Array(e.data.slice(5)), hello.tts_rate); return;
+  }
+  const m = JSON.parse(e.data);
+  if (m.turn) latestTurn = Math.max(latestTurn, m.turn);
+  switch (m.type) {
+    case 'hello': hello = m; stats.backends = Object.entries(m.backends).map(([k,v]) => `${k}:${v}`).join('  '); showStats(); break;
+    case 'state': { const el = $('#state'); el.textContent = m.state; el.className = m.state;
+      vidFps = m.state === 'listening' ? 4 : (m.state === 'idle' ? 1 : 2); startVideo(); break; }
+    case 'transcript': log('u', 'You: ' + m.text); curA = null; break;
+    case 'assistant_delta': if (!curA) curA = log('a', 'Assistant: '); curA.textContent += m.text; $('#log').scrollTop = 1e9; break;
+    case 'frames_used': stats.frames = `${m.n} sent (~${m.tokens} img tokens); ${m.stats.keyframes}/${m.stats.received} kept as keyframes`; showStats(); break;
+    case 'metrics': stats['time to first audio'] = `${m.ttfab_from_last_speech_ms} ms after you stopped (${m.ttfab_from_endpoint_ms} ms after turn start)`; showStats(); break;
+    case 'interrupt': dropUpTo = Math.max(dropUpTo, m.turn); stopPlayback(); log('sys', `interrupted (${m.reason})`); curA = null; break;
+    case 'barge_in': stats['barge-in'] = `${m.detect_to_flush_ms} ms to flush, ${m.detect_to_cancelled_ms} ms to fully cancel (+${m.vad_confirm_ms} ms VAD confirm)`; showStats(); break;
+  }
+}
+
+async function startVideo() {
+  clearTimeout(vidTimer);
+  const v = $('#cam'); if (!v.videoWidth) return;
+  const c = document.createElement('canvas'); c.width = 320; c.height = Math.round(320 * v.videoHeight / v.videoWidth);
+  const tick = () => {
+    if (!ws || ws.readyState !== 1) return;
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    c.toBlob(async b => { const ab = await b.arrayBuffer(); const m = new Uint8Array(1 + ab.byteLength); m[0] = 2; m.set(new Uint8Array(ab), 1); if (ws.readyState === 1) ws.send(m); }, 'image/jpeg', 0.6);
+    vidTimer = setTimeout(tick, 1000 / vidFps);
+  };
+  tick();
+}
+
+$('#go').onclick = async () => {
+  $('#go').disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }, video: { width: 640, height: 480 } });
+  } catch (err) { log('sys', 'Camera/microphone access was blocked. Allow both in the browser and press Start again.'); $('#go').disabled = false; return; }
+  $('#cam').srcObject = stream;
+  ctx = new AudioContext(); await ctx.resume();
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })));
+  worklet = new AudioWorkletNode(ctx, 'cap'); ctx.createMediaStreamSource(stream).connect(worklet);
+  worklet.port.onmessage = e => onMic(e.data);
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'); ws.binaryType = 'arraybuffer';
+  ws.onmessage = onMsg; ws.onclose = () => log('sys', 'Disconnected.');
+  ws.onopen = () => { log('sys', 'Connected. Start talking, or interrupt the assistant while it speaks.'); $('#stop').hidden = false; setTimeout(startVideo, 500); };
+};
+$('#stop').onclick = () => { ws && ws.close(); stream && stream.getTracks().forEach(t => t.stop()); ctx && ctx.close(); clearTimeout(vidTimer); $('#stop').hidden = true; $('#go').disabled = false; };
+$('#tf').onsubmit = e => { e.preventDefault(); const t = $('#ti').value.trim(); if (!t || !ws || ws.readyState !== 1) return; dropUpTo = latestTurn; stopPlayback(); ws.send(JSON.stringify({ type: 'text', text: t })); $('#ti').value = ''; };
+</script>
+</body>
+</html>

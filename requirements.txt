@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+numpy
+pillow
+websockets
+openai                # VLM_BACKEND=openai   (OPENAI_API_KEY=... or local vLLM/Ollama via OPENAI_BASE_URL=...)
+# optional real backends
+# faster-whisper      # ASR_BACKEND=whisper
+# anthropic           # VLM_BACKEND=claude   (export ANTHROPIC_API_KEY=...)
+# webrtcvad-wheels    # better VAD
+# apt install espeak-ng   # real TTS voice
